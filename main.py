@@ -48,7 +48,6 @@ MODEL_PROJECT_DIR = Path(
     os.getenv("MODEL_PROJECT_DIR", str(Path(__file__).parent.parent / "fjcu-hospital-model"))
 )
 OUT_DIR = MODEL_PROJECT_DIR / "outputs"
-METRICS_FILE = OUT_DIR / "metrics.json"
 MODEL_STATE_FILE = OUT_DIR / "model_state.json"
 
 PRED_FILE_MAP = {
@@ -70,6 +69,11 @@ class AgentRequest(BaseModel):
     vitals: Optional[dict] = {}
 
 
+class ActivateVersionRequest(BaseModel):
+    version: str
+    reason: str = "後台切換版本"
+
+
 class SwapModelRequest(BaseModel):
     target_key: str
     reason: str = "後台一鍵替換啟用模型"
@@ -78,7 +82,32 @@ class SwapModelRequest(BaseModel):
 # ------------------------------------------------------------------
 # 輔助函式：讀寫 model_state.json、metrics.json 與對位邏輯
 # ------------------------------------------------------------------
+VERSIONS_DIR = OUT_DIR / "versions"
+
+
+def _list_versions() -> list[str]:
+    if not VERSIONS_DIR.exists():
+        return []
+    return sorted(p.name for p in VERSIONS_DIR.iterdir() if p.is_dir())
+
+
+def _version_metrics() -> dict:
+    result = {}
+    for v in _list_versions():
+        f = VERSIONS_DIR / v / "metrics.json"
+        if f.exists():
+            result[v] = json.loads(f.read_text(encoding="utf-8")).get("models", [])
+    return result
+
+
+def _active_dir() -> Path:
+    """尚未啟用任何版本時讀 outputs/；啟用後只讀該版本資料夾。"""
+    version = _load_model_state().get("activeVersion")
+    return VERSIONS_DIR / version if version else OUT_DIR
+
+
 def _load_metrics_payload() -> dict:
+    METRICS_FILE = _active_dir() / "metrics.json"
     if not METRICS_FILE.exists():
         raise HTTPException(
             status_code=404,
@@ -103,9 +132,9 @@ def _load_model_state() -> dict:
 
 def _save_model_state(state: dict) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    MODEL_STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    tmp = MODEL_STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, MODEL_STATE_FILE)
 
 
 def _normalize_label(label: object) -> str:
@@ -332,6 +361,9 @@ def get_admin_models():
 
     return {
         "activeModelKey": active_key,
+        "activeVersion": state.get("activeVersion"),
+        "versions": _list_versions(),
+        "versionMetrics": _version_metrics(),
         "updatedAt": payload.get("updatedAt"),
         "labels": payload.get("labels", ["不住院", "住院", "加護病房"]),
         "models": models,
@@ -376,6 +408,30 @@ def swap_admin_model(req: SwapModelRequest):
         print("寫入 audit_logs 略過（請確認欄位名稱或 RLS）:", str(e))
 
     return get_admin_models()
+@app.post("/api/admin/versions/activate")
+def activate_version(req: ActivateVersionRequest):
+    if req.version not in _list_versions():
+        raise HTTPException(status_code=404, detail=f"查無版本: {req.version}")
+    needed = ["metrics.json"] + [f for f, _ in PRED_FILE_MAP.values()]
+    missing = [f for f in needed if not (VERSIONS_DIR / req.version / f).exists()]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"{req.version} 缺少檔案: {missing}")
+
+    state = _load_model_state()
+    prev = state.get("activeVersion") or "初始版"
+    log_entry = {
+        "id": f"ver-{int(datetime.now().timestamp() * 1000)}",
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "fromModel": prev,
+        "toModel": req.version,
+        "reason": req.reason,
+    }
+    state["activeVersion"] = req.version
+    state["swapLogs"] = [log_entry] + state.get("swapLogs", [])[:50]
+    _save_model_state(state)
+    return get_admin_models()
+
+
 @app.delete("/api/admin/models/swap-logs")
 def clear_admin_swap_logs():
     state = _load_model_state()
@@ -395,7 +451,7 @@ def get_patient_five_model_predictions(
 
     results = []
     for key, (fname, display_name) in PRED_FILE_MAP.items():
-        csv_path = OUT_DIR / fname
+        csv_path = _active_dir() / fname
         if not csv_path.exists():
             results.append({"key": key, "name": display_name, "found": False})
             continue
